@@ -119,8 +119,8 @@ flowchart TB
 
 **Computação**
 
-- **EC2 pública** (t3.small, Ubuntu 24.04): Grafana, n8n com PostgreSQL e pgAdmin, e agente do CloudWatch. Recebe um Elastic IP fixo para que a URL do Grafana não mude entre reinicializações.
-- **EC2 privada** (t3.small, Ubuntu 24.04): API e MySQL em containers orquestrados por Docker Compose. No primeiro boot, o UserData instala o Docker, clona o repositório `database_sql` para inicializar o banco e baixa a última imagem publicada da API no Docker Hub.
+- **EC2 pública** (t3.large, Ubuntu 26.04): Grafana, n8n com PostgreSQL e pgAdmin, e agente do CloudWatch. Recebe um Elastic IP fixo para que a URL do Grafana não mude entre reinicializações.
+- **EC2 privada** (t3.medium inicial, escalável até t3.large, Ubuntu 26.04): API e MySQL em containers orquestrados por Docker Compose. No primeiro boot, o UserData instala o Docker, clona o repositório `database_sql` para inicializar o banco e baixa a última imagem publicada da API no Docker Hub.
 
 **Dados e analytics**
 
@@ -132,6 +132,7 @@ flowchart TB
 
 - O agente do CloudWatch envia o syslog da instância pública ao grupo `/ec2/syslog`.
 - Uma dashboard do CloudWatch mostra CPU, rede, saldo de EBS e logs da instância pública; um alarme de CPU publica no tópico SNS `arq-infra-alerts`.
+- A stack de monitoramento observa CPU e memória da EC2 privada. Alarmes acionam uma Lambda que cria Change Sets e só executa mudanças in-place; CPU e memória baixas por 30 minutos permitem redução. Alarmes são reavaliados a cada cinco minutos, há cooldown de 15 minutos e falhas são notificadas por SNS. A troca de tipo interrompe temporariamente API e MySQL.
 - As Lambdas do pipeline publicam no mesmo tópico o resultado de cada etapa, com assuntos padronizados para sucesso e erro. O tópico entrega por e-mail ao endereço do projeto.
 
 ### 2.3 Arquitetura da aplicação
@@ -238,7 +239,7 @@ No Compose do back-end, o MySQL é inicializado com o script-base e a migração
 | --- | --- |
 | AWS CloudFormation | Infraestrutura como código, em stacks separadas por camada |
 | Amazon VPC, Internet Gateway e NAT Gateway | Rede isolada com subnets pública e privada |
-| Amazon EC2 (t3.small, Ubuntu 24.04 LTS) | Hospedagem dos containers |
+| Amazon EC2 (pública t3.large; privada t3.medium–t3.large, Ubuntu 26.04 LTS) | Hospedagem dos containers |
 | Elastic IP | Endereço fixo da instância pública |
 | Docker Engine e Docker Compose | Execução e orquestração dos containers |
 | Amazon S3 | Data lake em três camadas, com versionamento |
@@ -488,7 +489,7 @@ Estes recursos já estão previstos na interface e na API, mas ainda não têm f
 | --- | --- | --- |
 | Handlers das Lambdas no template ainda são marcadores, e a lógica de transformação fica fora do repositório | O pipeline não pode ser reproduzido apenas pelo template | Versionar o código das Lambdas no `automation-infra` |
 | Textos do template de armazenamento com caracteres corrompidos (codificação) | Assuntos e corpos dos e-mails do SNS com caracteres incorretos | Salvar o arquivo em UTF-8 e revisar os textos |
-| Stack de monitoramento fora do `automation_bash.sh`, e cobertura apenas da instância pública | Monitoramento depende de execução manual e não cobre a API | Incluir a stack no script e adicionar métricas e logs da instância privada |
+| Métrica de memória depende do Systems Manager e das permissões do instance profile | A stack falha se a associação não concluir; lacunas posteriores geram alerta de métrica ausente | Verificar a execução da associação SSM e as permissões `ssm:GetParameter` e `cloudwatch:PutMetricData` |
 | Alarme de CPU com limite de 5% | Alertas frequentes sem relevância | Ajustar o limite após medir o uso real |
 | Imagem da API sempre na tag `latest` | Dificulta reverter versões | Publicar tags versionadas e parametrizar a tag no template |
 | Migrações SQL não idempotentes e aplicadas manualmente | Risco de execução duplicada ou fora de ordem | Avaliar Flyway ou Liquibase (DT-06) |

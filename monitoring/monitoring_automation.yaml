@@ -1,5 +1,11 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Monitoramento do frontend escalavel pelo ALB e Auto Scaling Group
+Description: Monitoramento do frontend e escalonamento vertical da EC2 privada
+
+Parameters:
+  LambdaExecutionRoleName:
+    Type: String
+    Default: LabRole
+    Description: Role existente com confiança para Lambda, CloudFormation, CloudWatch, SNS e logs.
 
 Resources:
   FrontendDashboard:
@@ -59,11 +65,29 @@ Resources:
                     "title": "Instancias frontend ativas",
                     "period": 60
                   }
+                },
+                {
+                  "type": "metric",
+                  "x": 12,
+                  "y": 6,
+                  "width": 12,
+                  "height": 6,
+                  "properties": {
+                    "metrics": [
+                      [ "AWS/EC2", "CPUUtilization", "InstanceId", "${PrivateInstanceId}" ],
+                      [ "CWAgent", "mem_used_percent", "InstanceId", "${PrivateInstanceId}" ]
+                    ],
+                    "view": "timeSeries",
+                    "region": "${AWS::Region}",
+                    "title": "API e MySQL — EC2 privada (CPU e memória)",
+                    "period": 300
+                  }
                 }
               ]
             }
           - LoadBalancerFullName: !ImportValue FrontendLoadBalancerFullName
             AutoScalingGroupName: !ImportValue FrontendAutoScalingGroupName
+            PrivateInstanceId: !ImportValue PrivateInstanceId
 
   FrontendUnhealthyHostsAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -82,5 +106,571 @@ Resources:
           Value: !ImportValue FrontendTargetGroupFullName
         - Name: LoadBalancer
           Value: !ImportValue FrontendLoadBalancerFullName
+      AlarmActions:
+        - !ImportValue arq-infra-alert-topic-arn
+
+  PrivateInstanceCpuHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-Private-CPU-High"
+      AlarmDescription: Escala a EC2 privada quando a CPU supera 80% por cinco minutos.
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: InstanceId
+          Value: !ImportValue PrivateInstanceId
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !ImportValue arq-infra-alert-topic-arn
+
+  PrivateInstanceMemoryHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-Private-Memory-High"
+      AlarmDescription: Escala a EC2 privada quando a memória supera 85% por cinco minutos.
+      Namespace: CWAgent
+      MetricName: mem_used_percent
+      Dimensions:
+        - Name: InstanceId
+          Value: !ImportValue PrivateInstanceId
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: missing
+      AlarmActions:
+        - !ImportValue arq-infra-alert-topic-arn
+      InsufficientDataActions:
+        - !ImportValue arq-infra-alert-topic-arn
+
+  PrivateInstanceCpuLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-Private-CPU-Low"
+      AlarmDescription: CPU abaixo de 25% por 30 minutos.
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: InstanceId
+          Value: !ImportValue PrivateInstanceId
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 6
+      DatapointsToAlarm: 6
+      Threshold: 25
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+
+  PrivateInstanceMemoryLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-Private-Memory-Low"
+      AlarmDescription: Memória abaixo de 60% por 30 minutos.
+      Namespace: CWAgent
+      MetricName: mem_used_percent
+      Dimensions:
+        - Name: InstanceId
+          Value: !ImportValue PrivateInstanceId
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 6
+      DatapointsToAlarm: 6
+      Threshold: 60
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: missing
+
+  PrivateInstanceScaleDownAlarm:
+    Type: AWS::CloudWatch::CompositeAlarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-Private-Scale-Down"
+      AlarmDescription: Reduz a EC2 apenas quando CPU e memória permanecem baixas.
+      AlarmRule: !Sub 'ALARM("${PrivateInstanceCpuLowAlarm}") AND ALARM("${PrivateInstanceMemoryLowAlarm}")'
+
+  VerticalScalingFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Atualiza o parâmetro da classe da EC2 privada no compute-stack.
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${LambdaExecutionRoleName}
+      Timeout: 120
+      ReservedConcurrentExecutions: 1
+      Environment:
+        Variables:
+          COMPUTE_STACK_NAME: !ImportValue ComputeStackName
+          INSTANCE_TYPE_PARAMETER: PrivateInstanceType
+          INSTANCE_TYPES: !ImportValue PrivateInstanceTypeTiers
+          SCALE_COOLDOWN_MINUTES: '15'
+          CPU_HIGH_ALARM_NAME: !Ref PrivateInstanceCpuHighAlarm
+          MEMORY_HIGH_ALARM_NAME: !Ref PrivateInstanceMemoryHighAlarm
+          SCALE_DOWN_ALARM_NAME: !Ref PrivateInstanceScaleDownAlarm
+          ALERT_TOPIC_ARN: !ImportValue arq-infra-alert-topic-arn
+          SCALING_STATE_TABLE: !Ref ScalingStateTable
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import time
+          import uuid
+          from datetime import datetime, timedelta, timezone
+
+          import boto3
+          from botocore.config import Config
+
+          aws_config = Config(connect_timeout=3, read_timeout=10, retries={"max_attempts": 2})
+          cloudformation = boto3.client("cloudformation", config=aws_config)
+          cloudwatch = boto3.client("cloudwatch", config=aws_config)
+          dynamodb = boto3.client("dynamodb", config=aws_config)
+          sns = boto3.client("sns", config=aws_config)
+          stack_name = os.environ["COMPUTE_STACK_NAME"]
+          parameter_name = os.environ["INSTANCE_TYPE_PARAMETER"]
+          instance_types = tuple(os.environ["INSTANCE_TYPES"].split(","))
+          cooldown = timedelta(minutes=int(os.environ["SCALE_COOLDOWN_MINUTES"]))
+          alert_topic_arn = os.environ["ALERT_TOPIC_ARN"]
+          state_table = os.environ["SCALING_STATE_TABLE"]
+          high_alarm_names = (
+              os.environ["CPU_HIGH_ALARM_NAME"],
+              os.environ["MEMORY_HIGH_ALARM_NAME"],
+          )
+          scale_down_alarm_name = os.environ["SCALE_DOWN_ALARM_NAME"]
+
+
+          def notify(subject, message):
+              sns.publish(TopicArn=alert_topic_arn, Subject=subject[:100], Message=message)
+
+
+          def clear_blocked_state():
+              dynamodb.delete_item(
+                  TableName=state_table,
+                  Key={"StateKey": {"S": "blocked-change-set"}},
+              )
+
+
+          def is_blocked(block_key):
+              response = dynamodb.get_item(
+                  TableName=state_table,
+                  Key={"StateKey": {"S": "blocked-change-set"}},
+                  ConsistentRead=True,
+              )
+              item = response.get("Item", {})
+              expires_at = int(item.get("ExpiresAt", {}).get("N", "0"))
+              if expires_at <= int(time.time()):
+                  if item:
+                      clear_blocked_state()
+                  return False
+              return item.get("BlockKey", {}).get("S") == block_key
+
+
+          def record_blocked_state(block_key):
+              dynamodb.put_item(
+                  TableName=state_table,
+                  Item={
+                      "StateKey": {"S": "blocked-change-set"},
+                      "BlockKey": {"S": block_key},
+                      "ExpiresAt": {"N": str(int(time.time()) + 3600)},
+                  },
+              )
+
+
+          def evaluate_alarms():
+              response = cloudwatch.describe_alarms(
+                  AlarmNames=[*high_alarm_names, scale_down_alarm_name]
+              )
+              alarms = response.get("MetricAlarms", []) + response.get("CompositeAlarms", [])
+              states = {alarm["AlarmName"]: alarm["StateValue"] for alarm in alarms}
+              if any(states.get(name) == "ALARM" for name in high_alarm_names):
+                  return "up"
+              if states.get(scale_down_alarm_name) == "ALARM":
+                  return "down"
+              return None
+
+
+          def notify_stack_failure(event):
+              detail = event.get("detail", {})
+              status_details = detail.get("status-details", {})
+              status = status_details.get("status", "status desconhecido")
+              reason = status_details.get("status-reason", "motivo não informado")
+              notify(
+                  "Falha ao atualizar compute-stack",
+                  f"Stack: {stack_name}\nStatus: {status}\nMotivo: {reason}\n"
+                  f"Evento: {json.dumps(event, ensure_ascii=False, default=str)}",
+              )
+
+
+          def create_and_execute_change_set(target_type):
+              response = cloudformation.describe_stacks(StackName=stack_name)
+              stack = response["Stacks"][0]
+              status = stack["StackStatus"]
+              if status not in ("CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE"):
+                  print(f"Stack em estado {status}; nova avaliação tentará novamente.")
+                  return {"status": "deferred", "reason": "stack-busy", "stack_status": status}
+
+              last_update = stack.get("LastUpdatedTime")
+              if last_update and datetime.now(timezone.utc) - last_update < cooldown:
+                  print("Período de estabilização ativo; nova avaliação tentará novamente.")
+                  return {"status": "deferred", "reason": "cooldown"}
+
+              parameters = {
+                  parameter["ParameterKey"]: parameter["ParameterValue"]
+                  for parameter in stack.get("Parameters", [])
+              }
+              current_type = parameters.get(parameter_name)
+              if current_type not in instance_types:
+                  raise ValueError(f"Tipo atual não permitido: {current_type!r}")
+              if target_type not in instance_types:
+                  raise ValueError(f"Tipo de destino não permitido: {target_type!r}")
+              if current_type == target_type:
+                  return {"status": "unchanged", "instance_type": current_type}
+
+              updated_at = stack.get("LastUpdatedTime")
+              stack_revision = updated_at.isoformat() if updated_at else "initial"
+              block_key = f"{current_type}:{target_type}:{stack_revision}"
+              if is_blocked(block_key):
+                  return {"status": "blocked", "reason": "already-notified"}
+
+              change_set_name = f"vertical-{uuid.uuid4().hex[:20]}"
+              stack_parameters = [
+                  {"ParameterKey": parameter["ParameterKey"], "UsePreviousValue": True}
+                  for parameter in stack.get("Parameters", [])
+                  if parameter["ParameterKey"] != parameter_name
+              ]
+              stack_parameters.append({
+                  "ParameterKey": parameter_name,
+                  "ParameterValue": target_type,
+              })
+
+              change_set_id = cloudformation.create_change_set(
+                  StackName=stack_name,
+                  ChangeSetName=change_set_name,
+                  ChangeSetType="UPDATE",
+                  UsePreviousTemplate=True,
+                  Parameters=stack_parameters,
+                  Description=f"Vertical scaling {current_type} -> {target_type}",
+              )["Id"]
+
+              deadline = time.monotonic() + 75
+              while time.monotonic() < deadline:
+                  change_set = cloudformation.describe_change_set(
+                      ChangeSetName=change_set_id,
+                      StackName=stack_name,
+                  )
+                  if change_set["Status"] == "CREATE_COMPLETE":
+                      break
+                  if change_set["Status"] == "FAILED":
+                      reason = change_set.get("StatusReason", "motivo não informado")
+                      cloudformation.delete_change_set(
+                          ChangeSetName=change_set_id,
+                          StackName=stack_name,
+                      )
+                      if "didn't contain changes" in reason or "No updates are to be performed" in reason:
+                          notify(
+                              "Escalonamento vertical sem alteração",
+                              f"A stack informa {current_type}, mas não produziu mudança para "
+                              f"{target_type}. Verifique drift em {stack_name}.",
+                          )
+                          record_blocked_state(block_key)
+                          return {"status": "blocked", "reason": "no-change-set"}
+                      raise RuntimeError(f"Falha ao criar Change Set: {reason}")
+                  time.sleep(2)
+              else:
+                  try:
+                      cloudformation.delete_change_set(
+                          ChangeSetName=change_set_id,
+                          StackName=stack_name,
+                      )
+                  except Exception as error:
+                      print(f"Não foi possível excluir Change Set expirado: {error}")
+                  raise TimeoutError("Change Set não ficou pronto em 75 segundos")
+
+              changes = [change.get("ResourceChange", {}) for change in change_set.get("Changes", [])]
+              private_change = [
+                  change for change in changes
+                  if change.get("LogicalResourceId") == "PrivateInstance"
+              ]
+              safe_change = (
+                  len(changes) == 1
+                  and len(private_change) == 1
+                  and private_change[0].get("Action") == "Modify"
+                  and str(private_change[0].get("Replacement", "")).lower() == "false"
+              )
+              if not safe_change:
+                  summary = json.dumps(changes, ensure_ascii=False, default=str)
+                  cloudformation.delete_change_set(
+                      ChangeSetName=change_set_id,
+                      StackName=stack_name,
+                  )
+                  notify(
+                      "Escalonamento vertical bloqueado",
+                      f"Change Set recusado por não garantir alteração in-place.\n"
+                      f"Tipo atual: {current_type}\nTipo solicitado: {target_type}\n"
+                      f"Alterações: {summary}",
+                  )
+                  record_blocked_state(block_key)
+                  return {"status": "blocked", "reason": "replacement-or-unexpected-change"}
+
+              cloudformation.execute_change_set(
+                  ChangeSetName=change_set_id,
+                  StackName=stack_name,
+              )
+              print(f"Change Set iniciado: {current_type} -> {target_type}.")
+              return {"status": "submitted", "from": current_type, "to": target_type}
+
+
+          def handler(event, context):
+              if event.get("source") == "aws.cloudformation":
+                  notify_stack_failure(event)
+                  return {"status": "notified"}
+
+              direction = event.get("direction")
+              if direction == "evaluate":
+                  direction = evaluate_alarms()
+                  if direction is None:
+                      clear_blocked_state()
+                      return {"status": "idle"}
+              else:
+                  clear_blocked_state()
+              if direction not in ("up", "down"):
+                  raise ValueError("direction deve ser 'up', 'down' ou 'evaluate'")
+
+              response = cloudformation.describe_stacks(StackName=stack_name)
+              stack = response["Stacks"][0]
+              parameters = {
+                  parameter["ParameterKey"]: parameter["ParameterValue"]
+                  for parameter in stack.get("Parameters", [])
+              }
+              current_type = parameters.get(parameter_name)
+              if current_type not in instance_types:
+                  raise ValueError(f"Tipo atual não permitido: {current_type!r}")
+              current_index = instance_types.index(current_type)
+              target_index = current_index + (1 if direction == "up" else -1)
+              if target_index >= len(instance_types):
+                  block_key = f"limit:up:{current_type}"
+                  if not is_blocked(block_key):
+                      notify(
+                          "Limite de escalonamento vertical atingido",
+                          f"CPU ou memória seguem altas, mas {stack_name} já está em {current_type}, "
+                          "o maior tipo permitido.",
+                      )
+                      record_blocked_state(block_key)
+                  return {"status": "unchanged", "instance_type": current_type}
+              if target_index < 0:
+                  return {"status": "unchanged", "instance_type": current_type}
+              return create_and_execute_change_set(instance_types[target_index])
+
+  ScaleUpEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Aciona a Lambda quando CPU ou memória da instância privada estão altas.
+      EventPattern:
+        source:
+          - aws.cloudwatch
+        detail-type:
+          - CloudWatch Alarm State Change
+        resources:
+          - !GetAtt PrivateInstanceCpuHighAlarm.Arn
+          - !GetAtt PrivateInstanceMemoryHighAlarm.Arn
+        detail:
+          state:
+            value:
+              - ALARM
+      Targets:
+        - Arn: !GetAtt VerticalScalingFunction.Arn
+          Id: VerticalScaleUp
+          Input: '{"direction":"up"}'
+          DeadLetterConfig:
+            Arn: !GetAtt ScalingEventsDeadLetterQueue.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 3600
+            MaximumRetryAttempts: 10
+
+  ScaleDownEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Aciona a Lambda quando CPU e memória permanecem baixas.
+      EventPattern:
+        source:
+          - aws.cloudwatch
+        detail-type:
+          - CloudWatch Alarm State Change
+        resources:
+          - !GetAtt PrivateInstanceScaleDownAlarm.Arn
+        detail:
+          state:
+            value:
+              - ALARM
+      Targets:
+        - Arn: !GetAtt VerticalScalingFunction.Arn
+          Id: VerticalScaleDown
+          Input: '{"direction":"down"}'
+          DeadLetterConfig:
+            Arn: !GetAtt ScalingEventsDeadLetterQueue.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 3600
+            MaximumRetryAttempts: 10
+
+  ScaleReconcileEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Reavalia alarmes para recuperar escalonamentos adiados ou perdidos.
+      ScheduleExpression: rate(5 minutes)
+      Targets:
+        - Arn: !GetAtt VerticalScalingFunction.Arn
+          Id: ReconcileVerticalScaling
+          Input: '{"direction":"evaluate"}'
+          DeadLetterConfig:
+            Arn: !GetAtt ScalingEventsDeadLetterQueue.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 3600
+            MaximumRetryAttempts: 10
+
+  ComputeStackFailureEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Notifica falhas e rollbacks ao atualizar o compute-stack.
+      EventPattern:
+        source:
+          - aws.cloudformation
+        detail-type:
+          - CloudFormation Stack Status Change
+        resources:
+          - !ImportValue ComputeStackId
+        detail:
+          status-details:
+            status:
+              - UPDATE_ROLLBACK_COMPLETE
+              - UPDATE_ROLLBACK_FAILED
+      Targets:
+        - Arn: !GetAtt VerticalScalingFunction.Arn
+          Id: NotifyComputeStackFailure
+          DeadLetterConfig:
+            Arn: !GetAtt ScalingEventsDeadLetterQueue.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 3600
+            MaximumRetryAttempts: 10
+
+  ScalingEventsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  ScalingStateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      TimeToLiveSpecification:
+        AttributeName: ExpiresAt
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: StateKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: StateKey
+          KeyType: HASH
+
+  ScalingEventsDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref ScalingEventsDeadLetterQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt ScalingEventsDeadLetterQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !GetAtt ScaleUpEventRule.Arn
+                  - !GetAtt ScaleDownEventRule.Arn
+                  - !GetAtt ScaleReconcileEventRule.Arn
+                  - !GetAtt ComputeStackFailureEventRule.Arn
+
+  ScalingEventsDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-Scaling-Events-DLQ-Not-Empty"
+      AlarmDescription: Notifica quando um evento de escalonamento não consegue chegar à Lambda.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ScalingEventsDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !ImportValue arq-infra-alert-topic-arn
+
+  AllowScaleUpEventRuleInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt VerticalScalingFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScaleUpEventRule.Arn
+
+  AllowScaleDownEventRuleInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt VerticalScalingFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScaleDownEventRule.Arn
+
+  AllowScaleReconcileEventRuleInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt VerticalScalingFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScaleReconcileEventRule.Arn
+
+  AllowComputeStackFailureEventRuleInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt VerticalScalingFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ComputeStackFailureEventRule.Arn
+
+  VerticalScalingFunctionInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref VerticalScalingFunction
+      Qualifier: '$LATEST'
+      MaximumEventAgeInSeconds: 3600
+      MaximumRetryAttempts: 2
+      DestinationConfig:
+        OnFailure:
+          Destination: !ImportValue arq-infra-alert-topic-arn
+
+  VerticalScalingFunctionErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-Vertical-Scaling-Lambda-Errors"
+      AlarmDescription: Notifica erros da Lambda de escalonamento.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref VerticalScalingFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
       AlarmActions:
         - !ImportValue arq-infra-alert-topic-arn
