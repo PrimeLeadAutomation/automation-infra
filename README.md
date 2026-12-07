@@ -10,6 +10,8 @@ Sujeito a melhorias.
 
 Arquitetura, stack, decisões técnicas e recursos externos de toda a solução: [doc.md](doc.md).
 
+**Como subir o site em primelead-automation.com: [DEPLOY.md](DEPLOY.md).**
+
 ## Backend (instância privada)
 A `PrivateInstance` sobe via UserData o backend Spring Boot (Kotlin) e um MySQL 8 com `docker compose`, em `/opt/backend`. O backend vem da imagem pública `izabellefigueiredo1/primelead-backend:latest` do Docker Hub (precisa ser `linux/amd64`). O banco é criado a partir de `database_sql/primelead_automation_script.sql`.
 

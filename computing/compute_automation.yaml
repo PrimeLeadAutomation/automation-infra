@@ -15,28 +15,54 @@ Parameters:
     Description: Nome do instance profile já existente.
   PrivateInstanceType:
     Type: String
-    Default: t3.small
+    # t3.medium: o escalonamento vertical só reconhece t3.medium e t3.large
+    # (PrivateInstanceTypeTiers); com t3.small a Lambda recusava qualquer mudança.
+    Default: t3.medium
     AllowedValues:
       - t3.small
       - t3.medium
       - t3.large
     Description: Tipo atual da EC2 privada; a stack de monitoramento pode atualizá-lo.
-  FrontendImage:
+  DockerHubUser:
     Type: String
-    Default: ayrtoncasa/primelead-frontend:1.2
-    Description: Imagem publicada do front-end PrimeLead.
+    AllowedPattern: '[a-z0-9._-]+'
+    Description: Usuário do Docker Hub (minúsculas) que publica primelead-backend, primelead-frontend e primelead-database.
+  ImageTag:
+    Type: String
+    Default: latest
+    Description: Tag das três imagens.
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Domínio público do site (ex. primelead-automation.com). Vazio = usa o DNS do ALB.
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: ARN de um certificado do ACM para o domínio. Vazio = ALB só em HTTP (HTTPS fica com o Cloudflare).
+  SecretsPath:
+    Type: String
+    Default: /primelead/prod/
+    Description: Caminho no SSM Parameter Store com os segredos da API (scripts/put_secrets.sh).
+
+Conditions:
+  HasDomain: !Not [!Equals [!Ref DomainName, '']]
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, '']]
 
 Resources:
 
   LoadBalancerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Acesso HTTP publico ao Application Load Balancer
+      GroupDescription: Acesso HTTP e HTTPS publico ao Application Load Balancer
       VpcId: !ImportValue VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 80
           ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
           CidrIp: 0.0.0.0/0
 
   FrontendSecurityGroup:
@@ -73,10 +99,11 @@ Resources:
           ToPort: 5678
           CidrIp: 0.0.0.0/0
 
+  # O front (ASG) chama a API na EC2 privada; antes a regra estava no SG da EC2 pública.
   FrontendToBackendIngress:
     Type: AWS::EC2::SecurityGroupIngress
     Properties:
-      GroupId: !Ref SecurityGroup
+      GroupId: !Ref PrivateSecurityGroup
       IpProtocol: tcp
       FromPort: 8081
       ToPort: 8081
@@ -295,83 +322,107 @@ Resources:
         - Key: Name
           Value: arq-infra-ec2-private
       UserData:
-        Fn::Base64: |
-          #!/bin/bash
-          set -euxo pipefail
-          exec > >(tee /var/log/primelead-userdata.log) 2>&1
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            set -euxo pipefail
+            exec > >(tee /var/log/primelead-userdata.log) 2>&1
 
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update -y
-          apt-get install -y docker.io docker-compose-v2 openssl
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -y
+            apt-get install -y docker.io docker-compose-v2 openssl
+            snap install aws-cli --classic
 
-          systemctl enable docker
-          systemctl start docker
+            systemctl enable docker
+            systemctl start docker
+            until docker info >/dev/null 2>&1; do sleep 2; done
+            usermod -aG docker ubuntu || true
 
-          until docker info >/dev/null 2>&1; do
-            sleep 2
-          done
+            mkdir -p /opt/primelead
+            cd /opt/primelead
 
-          usermod -aG docker ubuntu || true
+            # Senhas do MySQL: geradas uma única vez nesta máquina e nunca sobrescritas
+            # (o volume do banco já foi criado com elas).
+            if [ ! -f db.env ]; then
+              umask 077
+              printf 'MYSQL_ROOT_PASSWORD=%s\nDB_PASSWORD=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > db.env
+            fi
 
-          mkdir -p /opt/primelead
-          cd /opt/primelead
-
-          if [ ! -f .env ]; then
+            # deploy.sh: relê os segredos do SSM e atualiza os containers.
+            # Use depois de publicar imagens novas ou mudar um segredo: sudo /opt/primelead/deploy.sh
+            cat <<'EOF' > deploy.sh
+            #!/bin/bash
+            set -euo pipefail
+            cd /opt/primelead
             umask 077
-            cat <<EOF > .env
-          MYSQL_ROOT_PASSWORD=$(openssl rand -hex 32)
-          DB_PASSWORD=$(openssl rand -hex 32)
-          EOF
-          fi
+            /snap/bin/aws ssm get-parameters-by-path --region ${AWS::Region} --path ${SecretsPath} \
+              --recursive --with-decryption --query 'Parameters[*].[Name,Value]' --output text \
+              | while IFS=$'\t' read -r name value; do printf "%s='%s'\n" "$(basename "$name")" "$value"; done > app.env.tmp
+            mv app.env.tmp app.env
+            cat db.env > .env
+            docker compose pull
+            docker compose up -d --remove-orphans
+            docker image prune -f
+            EOF
+            chmod 700 deploy.sh
 
-          cat <<'EOF' > docker-compose.yml
-          services:
-            database:
-              image: ayrtoncasa/primelead_database:1.4
-              container_name: primelead_database
-              restart: unless-stopped
-              environment:
-                MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
-                MYSQL_DATABASE: PrimeLeadAutomation
-                MYSQL_USER: primelead
-                MYSQL_PASSWORD: ${DB_PASSWORD}
-              volumes:
-                - primelead_database_data:/var/lib/mysql
-              healthcheck:
-                test: ["CMD-SHELL", "mysql -h 127.0.0.1 -u primelead -p\"$$MYSQL_PASSWORD\" PrimeLeadAutomation -e 'SELECT 1' >/dev/null 2>&1"]
-                interval: 10s
-                timeout: 5s
-                retries: 20
-                start_period: 60s
-              networks:
-                - primelead_network
+            cat <<'EOF' > docker-compose.yml
+            services:
+              database:
+                image: ${DockerHubUser}/primelead-database:${ImageTag}
+                container_name: primelead_database
+                restart: unless-stopped
+                environment:
+                  MYSQL_ROOT_PASSWORD: ${!MYSQL_ROOT_PASSWORD}
+                  MYSQL_DATABASE: PrimeLeadAutomation
+                  MYSQL_USER: primelead
+                  MYSQL_PASSWORD: ${!DB_PASSWORD}
+                volumes:
+                  - primelead_database_data:/var/lib/mysql
+                healthcheck:
+                  test: ["CMD-SHELL", "mysql -h 127.0.0.1 -u primelead -p\"$$MYSQL_PASSWORD\" PrimeLeadAutomation -e 'SELECT 1' >/dev/null 2>&1"]
+                  interval: 10s
+                  timeout: 5s
+                  retries: 30
+                  start_period: 120s
+                networks:
+                  - primelead_network
 
-            backend:
-              image: ayrtoncasa/primelead-backend:1.0
-              container_name: primelead_backend
-              restart: unless-stopped
-              ports:
-                - "8081:8081"
-              environment:
-                SPRING_DATASOURCE_URL: jdbc:mysql://database:3306/PrimeLeadAutomation
-                SPRING_DATASOURCE_USERNAME: primelead
-                SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD}
-              depends_on:
-                database:
-                  condition: service_healthy
-              networks:
-                - primelead_network
+              backend:
+                image: ${DockerHubUser}/primelead-backend:${ImageTag}
+                container_name: primelead_backend
+                restart: unless-stopped
+                ports:
+                  - "8081:8081"
+                # Segredos do SSM (FOUNDRY_*, MAIL_*, GOOGLE_*, PRIMELEAD_ENCRYPTION_KEY...).
+                env_file: app.env
+                environment:
+                  SPRING_DATASOURCE_URL: jdbc:mysql://database:3306/PrimeLeadAutomation
+                  SPRING_DATASOURCE_USERNAME: primelead
+                  SPRING_DATASOURCE_PASSWORD: ${!DB_PASSWORD}
+                  PORT: "8081"
+                  APP_URL: ${SiteUrl}
+                  CORS_ALLOWED_ORIGINS: ${SiteUrl}
+                  GOOGLE_REDIRECT_URI: ${SiteUrl}/api/v1/auth/google/callback
+                depends_on:
+                  database:
+                    condition: service_healthy
+                networks:
+                  - primelead_network
 
-          networks:
-            primelead_network:
-              driver: bridge
+            networks:
+              primelead_network:
+                driver: bridge
 
-          volumes:
-            primelead_database_data:
-          EOF
+            volumes:
+              primelead_database_data:
+            EOF
 
-          docker compose pull
-          docker compose up -d
+            ./deploy.sh
+          - SiteUrl: !If
+              - HasDomain
+              - !Sub https://${DomainName}
+              - !Sub http://${ApplicationLoadBalancer.DNSName}
 
   PrivateCloudWatchAgentConfig:
     Type: AWS::SSM::Parameter
@@ -460,7 +511,7 @@ Resources:
             cat <<'EOF' > docker-compose.yml
             services:
               frontend:
-                image: ${FrontendImage}
+                image: ${DockerHubUser}/primelead-frontend:${ImageTag}
                 container_name: primelead_front
                 restart: unless-stopped
                 ports:
@@ -480,7 +531,7 @@ Resources:
       TargetType: instance
       VpcId: !ImportValue VpcId
       HealthCheckEnabled: true
-      HealthCheckPath: /
+      HealthCheckPath: /health
       HealthCheckProtocol: HTTP
       HealthCheckIntervalSeconds: 30
       HealthCheckTimeoutSeconds: 5
@@ -502,12 +553,35 @@ Resources:
         - !ImportValue PublicSubnetId
         - !ImportValue PublicSubnet2Id
 
+  # Sem certificado: a porta 80 entrega o site (o Cloudflare faz o HTTPS na frente).
+  # Com certificado: a porta 80 só redireciona para a 443.
   ApplicationLoadBalancerListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Properties:
       LoadBalancerArn: !Ref ApplicationLoadBalancer
       Port: 80
       Protocol: HTTP
+      DefaultActions:
+        - !If
+          - HasCertificate
+          - Type: redirect
+            RedirectConfig:
+              Protocol: HTTPS
+              Port: '443'
+              StatusCode: HTTP_301
+          - Type: forward
+            TargetGroupArn: !Ref FrontendTargetGroup
+
+  ApplicationLoadBalancerHttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCertificate
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
       DefaultActions:
         - Type: forward
           TargetGroupArn: !Ref FrontendTargetGroup
@@ -589,6 +663,13 @@ Outputs:
     Value: !GetAtt FrontendTargetGroup.TargetGroupFullName
     Export:
       Name: FrontendTargetGroupFullName
+
+  SiteUrl:
+    Description: Endereço do site.
+    Value: !If
+      - HasDomain
+      - !Sub https://${DomainName}
+      - !Sub http://${ApplicationLoadBalancer.DNSName}
 
   FrontendAutoScalingGroupName:
     Value: !Ref FrontendAutoScalingGroup
